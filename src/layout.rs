@@ -206,7 +206,7 @@ fn add_missing_glyph_source_location(error: Error, source: &str, label: &str) ->
     Error(format!("{}; location {label} {line} {column}", error.0))
 }
 
-type LoadedNodeImages = HashMap<usize, Result<Arc<ImageData>>>;
+type LoadedNodeImages = HashMap<usize, ImageResult<Arc<ImageData>>>;
 
 #[derive(Clone)]
 struct SourceContext {
@@ -218,6 +218,7 @@ struct SourceContext {
     svg_dpi: f32,
     base_dir: PathBuf,
     images: Arc<Mutex<ImageCache>>,
+    recover_image_errors: bool,
 }
 
 impl SourceContext {
@@ -239,6 +240,7 @@ impl SourceContext {
             svg_dpi,
             base_dir,
             images,
+            recover_image_errors: false,
         }
     }
 
@@ -247,7 +249,7 @@ impl SourceContext {
         src: &str,
         fonts: &FontRegistry,
         token: Option<&AtomicBool>,
-    ) -> Result<Arc<ImageData>> {
+    ) -> ImageResult<Arc<ImageData>> {
         cancelled(token)?;
         let (bytes, svg) = if src.starts_with("data:") {
             let (bytes, format) = data_image(src, self.remaining_resource_bytes())?;
@@ -256,17 +258,17 @@ impl SourceContext {
             let source = local_image_source(src)?;
             let path = local_resource_path(&self.base_dir, &source, self.limits.restrict_base_dir)?;
             let file_size = std::fs::metadata(&path)
-                .map_err(|e| Error(format!("image {}: {e}", path.display())))?
+                .map_err(|e| ImageLoadError::read_file(&path, e))?
                 .len() as usize;
             if file_size > self.remaining_resource_bytes() {
-                return Err(Error("render limit exceeded: max_resource_bytes".into()));
+                return Err(Error("render limit exceeded: max_resource_bytes".into()).into());
             }
             let mut bytes = Vec::new();
-            let file = std::fs::File::open(&path)
-                .map_err(|e| Error(format!("image {}: {e}", path.display())))?;
+            let file =
+                std::fs::File::open(&path).map_err(|e| ImageLoadError::read_file(&path, e))?;
             file.take(self.remaining_resource_bytes().saturating_add(1) as u64)
                 .read_to_end(&mut bytes)
-                .map_err(|e| Error(format!("image {}: {e}", path.display())))?;
+                .map_err(|e| ImageLoadError::read_file(&path, e))?;
             let svg = path
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
@@ -280,9 +282,9 @@ impl SourceContext {
                 .with_guessed_format()
                 .map_err(|e| Error(format!("image format: {e}")))?
                 .into_dimensions()
-                .map_err(|e| Error(format!("image dimensions: {e}")))?;
+                .map_err(|e| ImageLoadError::raster_decode("image dimensions", e))?;
             if u64::from(dimensions.0) * u64::from(dimensions.1) > self.limits.max_image_pixels {
-                return Err(Error("render limit exceeded: max_image_pixels".into()));
+                return Err(Error("render limit exceeded: max_image_pixels".into()).into());
             }
             Some(dimensions)
         };
@@ -326,11 +328,11 @@ impl SourceContext {
                     if image::guess_format(&bytes).ok() == Some(image::ImageFormat::Jpeg) {
                         let mut decoder =
                             image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(&bytes))
-                                .map_err(|e| Error(format!("JPEG metadata: {e}")))?;
+                                .map_err(|e| ImageLoadError::raster_decode("JPEG metadata", e))?;
                         Some((
-                            decoder
-                                .orientation()
-                                .map_err(|e| Error(format!("JPEG orientation: {e}")))?,
+                            decoder.orientation().map_err(|e| {
+                                ImageLoadError::raster_decode("JPEG orientation", e)
+                            })?,
                             decoder.color_type(),
                         ))
                     } else {
@@ -354,7 +356,7 @@ impl SourceContext {
                     })
                 } else {
                     let mut image = image::load_from_memory(&bytes)
-                        .map_err(|e| Error(format!("image decode: {e}")))?;
+                        .map_err(|e| ImageLoadError::raster_decode("image decode", e))?;
                     if let Some((orientation, _)) = jpeg_metadata {
                         image.apply_orientation(orientation);
                     }
@@ -463,16 +465,25 @@ fn add_text_token_location(
     if error.0.contains("; location ") || token.is_empty() {
         return error;
     }
-    let location = find_source_location(css_text, token)
+    let Some((source, (line, column))) = text_token_location(token, html, css_text, source_name)
+    else {
+        return error;
+    };
+    Error(format!("{}; location {source} {line} {column}", error.0))
+}
+
+fn text_token_location<'a>(
+    token: &str,
+    html: &str,
+    css_text: &str,
+    source_name: Option<&'a str>,
+) -> Option<(&'a str, (usize, usize))> {
+    find_source_location(css_text, token)
         .map(|position| ("<css>", position))
         .or_else(|| {
             find_source_location(html, token)
                 .map(|position| (source_name.unwrap_or("<html>"), position))
-        });
-    let Some((source, (line, column))) = location else {
-        return error;
-    };
-    Error(format!("{}; location {source} {line} {column}", error.0))
+        })
 }
 
 fn add_css_error_location(
@@ -923,10 +934,10 @@ fn local_image_source(src: &str) -> Result<String> {
     let mut input = path.bytes();
     while let Some(byte) = input.next() {
         if byte == b'%' {
-            let high = input.next().and_then(|byte| char::from(byte).to_digit(16));
-            let low = input.next().and_then(|byte| char::from(byte).to_digit(16));
-            let decoded = high.zip(low).map(|(high, low)| ((high << 4) | low) as u8);
-            bytes.push(decoded.ok_or_else(|| Error("invalid local file URI escape".into()))?);
+            bytes.push(
+                percent_escape(&mut input)
+                    .ok_or_else(|| Error("invalid local file URI escape".into()))?,
+            );
         } else {
             bytes.push(byte);
         }
@@ -940,15 +951,130 @@ fn local_image_source(src: &str) -> Result<String> {
     };
     Ok(path)
 }
+
+fn percent_escape(input: &mut std::str::Bytes<'_>) -> Option<u8> {
+    let high = char::from(input.next()?).to_digit(16)?;
+    let low = char::from(input.next()?).to_digit(16)?;
+    Some(((high << 4) | low) as u8)
+}
+
+#[derive(Clone)]
+enum ImageLoadError {
+    MalformedSvg(Error),
+    InvalidImage(Error),
+    Unavailable(Error),
+    Other(Error),
+}
+
+impl ImageLoadError {
+    fn can_omit(&self) -> bool {
+        matches!(
+            self,
+            Self::MalformedSvg(_) | Self::InvalidImage(_) | Self::Unavailable(_)
+        ) || matches!(self, Self::Other(error) if error.0 == "unsupported image data URI media type")
+    }
+
+    fn raster_decode(context: &str, error: image::ImageError) -> Self {
+        let message = Error(format!("{context}: {error}"));
+        if matches!(error, image::ImageError::Limits(_)) {
+            Self::Other(message)
+        } else {
+            Self::InvalidImage(message)
+        }
+    }
+
+    fn read_file(path: &Path, error: std::io::Error) -> Self {
+        use std::io::ErrorKind;
+        let message = Error(format!("image {}: {error}", path.display()));
+        match error.kind() {
+            ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory => {
+                Self::Unavailable(message)
+            }
+            _ => Self::Other(message),
+        }
+    }
+}
+
+impl From<Error> for ImageLoadError {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<ImageLoadError> for Error {
+    fn from(error: ImageLoadError) -> Self {
+        match error {
+            ImageLoadError::MalformedSvg(error)
+            | ImageLoadError::InvalidImage(error)
+            | ImageLoadError::Unavailable(error)
+            | ImageLoadError::Other(error) => error,
+        }
+    }
+}
+
+type ImageResult<T> = std::result::Result<T, ImageLoadError>;
+
 enum ImageFormat {
     Raster(image::ImageFormat),
     Svg,
 }
-fn data_image(src: &str, remaining: usize) -> Result<(Vec<u8>, ImageFormat)> {
-    let (header, payload) = src
-        .strip_prefix("data:")
-        .and_then(|value| value.split_once(','))
-        .ok_or_else(|| Error("invalid image data URI".into()))?;
+
+impl ImageFormat {
+    fn invalid_payload(&self, error: Error) -> ImageLoadError {
+        match self {
+            Self::Svg => ImageLoadError::MalformedSvg(error),
+            Self::Raster(_) => ImageLoadError::InvalidImage(error),
+        }
+    }
+}
+
+fn decode_image_payload(
+    payload: &str,
+    base64: bool,
+    remaining: usize,
+    format: &ImageFormat,
+) -> ImageResult<Vec<u8>> {
+    let limit_error = || Error("render limit exceeded: max_resource_bytes".into()).into();
+    if base64 {
+        if payload.len() > (remaining.saturating_mul(4) / 3).saturating_add(8) {
+            return Err(limit_error());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .map_err(|e| {
+                format.invalid_payload(Error(format!("invalid image data URI base64: {e}")))
+            })?;
+        if bytes.len() > remaining {
+            return Err(limit_error());
+        }
+        return Ok(bytes);
+    }
+
+    let payload = payload.split_once('#').map_or(payload, |(body, _)| body);
+    let mut bytes = Vec::with_capacity(payload.len().min(remaining));
+    let mut input = payload.bytes();
+    while let Some(byte) = input.next() {
+        if bytes.len() == remaining {
+            return Err(limit_error());
+        }
+        let decoded = if byte == b'%' {
+            percent_escape(&mut input).ok_or_else(|| {
+                format.invalid_payload(Error("invalid image data URI percent escape".into()))
+            })?
+        } else {
+            byte
+        };
+        bytes.push(decoded);
+    }
+    Ok(bytes)
+}
+
+fn data_image(src: &str, remaining: usize) -> ImageResult<(Vec<u8>, ImageFormat)> {
+    let invalid_uri = || Error("invalid image data URI".into());
+    let data = src.strip_prefix("data:").ok_or_else(invalid_uri)?;
+    let (header, payload) = data
+        .split_once(',')
+        .map_or((data, None), |(header, payload)| (header, Some(payload)));
     let mut parts = header.split(';');
     let format = match parts
         .next()
@@ -961,20 +1087,12 @@ fn data_image(src: &str, remaining: usize) -> Result<(Vec<u8>, ImageFormat)> {
         "image/gif" => ImageFormat::Raster(image::ImageFormat::Gif),
         "image/webp" => ImageFormat::Raster(image::ImageFormat::WebP),
         "image/svg+xml" | "image/svg" => ImageFormat::Svg,
-        _ => return Err(Error("unsupported image data URI media type".into())),
+        _ if payload.is_none() => return Err(ImageLoadError::InvalidImage(invalid_uri())),
+        _ => return Err(Error("unsupported image data URI media type".into()).into()),
     };
-    if !parts.any(|part| part.eq_ignore_ascii_case("base64")) {
-        return Err(Error("image data URI requires base64 encoding".into()));
-    }
-    if payload.len() > (remaining.saturating_mul(4) / 3).saturating_add(8) {
-        return Err(Error("render limit exceeded: max_resource_bytes".into()));
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(payload)
-        .map_err(|e| Error(format!("invalid image data URI base64: {e}")))?;
-    if bytes.len() > remaining {
-        return Err(Error("render limit exceeded: max_resource_bytes".into()));
-    }
+    let payload = payload.ok_or_else(|| format.invalid_payload(invalid_uri()))?;
+    let base64 = parts.any(|part| part.eq_ignore_ascii_case("base64"));
+    let bytes = decode_image_payload(payload, base64, remaining, &format)?;
     if let ImageFormat::Raster(expected) = format {
         if image::guess_format(&bytes).ok() == Some(expected) {
             return Ok((bytes, format));
@@ -991,9 +1109,9 @@ fn data_image(src: &str, remaining: usize) -> Result<(Vec<u8>, ImageFormat)> {
         {
             return Ok((bytes, ImageFormat::Svg));
         }
-        return Err(Error(
+        return Err(ImageLoadError::InvalidImage(Error(
             "image data URI media type does not match content".into(),
-        ));
+        )));
     }
     Ok((bytes, format))
 }
@@ -1054,12 +1172,13 @@ fn render_svg(
     dpi: f32,
     pixel_limit: u64,
     fonts: &FontRegistry,
-) -> Result<ImageData> {
+) -> ImageResult<ImageData> {
     use resvg::{tiny_skia, usvg};
 
-    let xml = std::str::from_utf8(bytes).map_err(|e| Error(format!("SVG UTF-8: {e}")))?;
-    let source =
-        usvg::roxmltree::Document::parse(xml).map_err(|e| Error(format!("SVG XML parse: {e}")))?;
+    let xml = std::str::from_utf8(bytes)
+        .map_err(|e| ImageLoadError::MalformedSvg(Error(format!("SVG UTF-8: {e}"))))?;
+    let source = usvg::roxmltree::Document::parse(xml)
+        .map_err(|e| ImageLoadError::MalformedSvg(Error(format!("SVG XML parse: {e}"))))?;
     for node in source.descendants().filter(|node| node.is_element()) {
         let tag = node.tag_name().name();
         if matches!(
@@ -1075,7 +1194,7 @@ fn render_svg(
                 | "animateMotion"
                 | "set"
         ) {
-            return Err(Error(format!("SVG element is unsupported: {tag}")));
+            return Err(Error(format!("SVG element is unsupported: {tag}")).into());
         }
         if tag == "use" {
             if let Some(href) = node
@@ -1086,7 +1205,8 @@ fn render_svg(
                 if !href.starts_with('#') {
                     return Err(Error(format!(
                         "SVG external use reference is unsupported: {href}"
-                    )));
+                    ))
+                    .into());
                 }
             }
         }
@@ -1109,11 +1229,12 @@ fn render_svg(
             if !href.starts_with("data:") {
                 return Err(Error(format!(
                     "SVG external image resource is unsupported: {href}"
-                )));
+                ))
+                .into());
             }
             let (embedded, format) = data_image(href, bytes.len())?;
             if !matches!(format, ImageFormat::Raster(_)) {
-                return Err(Error("nested SVG images are unsupported".into()));
+                return Err(Error("nested SVG images are unsupported".into()).into());
             }
             let (width, height) = image::ImageReader::new(std::io::Cursor::new(&embedded))
                 .with_guessed_format()
@@ -1121,7 +1242,7 @@ fn render_svg(
                 .into_dimensions()
                 .map_err(|e| Error(format!("SVG embedded image dimensions: {e}")))?;
             if u64::from(width) * u64::from(height) > pixel_limit {
-                return Err(Error("render limit exceeded: max_image_pixels".into()));
+                return Err(Error("render limit exceeded: max_image_pixels".into()).into());
             }
         }
     }
@@ -1133,7 +1254,7 @@ fn render_svg(
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
     let font_sources = fonts.source_bytes()?;
     if has_text && font_sources.is_empty() {
-        return Err(Error("SVG text requires a registered font".into()));
+        return Err(Error("SVG text requires a registered font".into()).into());
     }
     for text_node in source
         .descendants()
@@ -1157,8 +1278,8 @@ fn render_svg(
     for font_source in &font_sources {
         options.fontdb_mut().load_font_data(font_source.clone());
     }
-    let tree =
-        usvg::Tree::from_data(bytes, &options).map_err(|e| Error(format!("SVG parse: {e}")))?;
+    let tree = usvg::Tree::from_data(bytes, &options)
+        .map_err(|e| ImageLoadError::MalformedSvg(Error(format!("SVG parse: {e}"))))?;
     let intrinsic = tree.size();
     let scale = dpi / 96.0;
     let width = (intrinsic.width() * scale).ceil();
@@ -1170,11 +1291,11 @@ fn render_svg(
         || width > u32::MAX as f32
         || height > u32::MAX as f32
     {
-        return Err(Error("SVG raster dimensions are invalid".into()));
+        return Err(Error("SVG raster dimensions are invalid".into()).into());
     }
     let (width, height) = (width as u32, height as u32);
     if u64::from(width) * u64::from(height) > pixel_limit {
-        return Err(Error("render limit exceeded: max_image_pixels".into()));
+        return Err(Error("render limit exceeded: max_image_pixels".into()).into());
     }
     let mut pixmap = tiny_skia::Pixmap::new(width, height)
         .ok_or_else(|| Error("SVG raster allocation failed".into()))?;
@@ -1203,7 +1324,7 @@ fn render_svg(
             .load_font_data(font_source.clone());
     }
     let vector_tree = svg2pdf::usvg::Tree::from_data(bytes, &vector_options)
-        .map_err(|e| Error(format!("SVG vector parse: {e}")))?;
+        .map_err(|e| ImageLoadError::MalformedSvg(Error(format!("SVG vector parse: {e}"))))?;
     let conversion = svg2pdf::ConversionOptions {
         raster_scale: dpi / 96.0,
         embed_text: false,
@@ -1544,6 +1665,8 @@ pub struct Renderer {
     pub presentational_hints: bool,
     /// Use font bounding boxes for line-box sizing in the WeasyPrint compatibility API.
     pub use_font_bbox_for_line_height: bool,
+    /// Allow unavailable or invalid image resources to be omitted in non-strict rendering.
+    pub recover_image_errors: bool,
     images: Arc<Mutex<ImageCache>>,
 }
 impl Renderer {
@@ -1563,6 +1686,7 @@ impl Renderer {
             max_image_dpi: None,
             presentational_hints: false,
             use_font_bbox_for_line_height: false,
+            recover_image_errors: false,
             images: Arc::new(Mutex::new(ImageCache::default())),
         }
     }
@@ -1761,15 +1885,18 @@ impl Renderer {
             warnings,
             self.limits.clone(),
             token,
-            SourceContext::new(
-                html,
-                self.source_name.clone(),
-                self.limits.clone(),
-                font_resource_bytes,
-                self.svg_dpi,
-                self.base_dir.clone(),
-                self.images.clone(),
-            ),
+            SourceContext {
+                recover_image_errors: self.recover_image_errors && !self.strict,
+                ..SourceContext::new(
+                    html,
+                    self.source_name.clone(),
+                    self.limits.clone(),
+                    font_resource_bytes,
+                    self.svg_dpi,
+                    self.base_dir.clone(),
+                    self.images.clone(),
+                )
+            },
             margin_box_defaults.family,
             margin_box_defaults.font_size,
         );
@@ -1780,7 +1907,7 @@ impl Renderer {
         flow.render_fixed_nodes()
             .map_err(|error| add_html_location(error, html, self.source_name.as_deref()))?;
         flow.compose_positioned_layers();
-        flow.render_page_backgrounds()?;
+        flow.render_page_backgrounds(css_text)?;
         flow.render_margin_boxes().map_err(|error| {
             let css_error = add_missing_glyph_source_location(error, css_text, "<css>");
             add_html_location(css_error, html, self.source_name.as_deref())
@@ -2253,10 +2380,11 @@ fn load_node_image(
     fonts: &FontRegistry,
     source: &SourceContext,
     token: Option<&AtomicBool>,
-) -> Result<Arc<ImageData>> {
+) -> ImageResult<Arc<ImageData>> {
     let src = node
         .attr("src")
-        .ok_or_else(|| Error("img needs src".into()))?;
+        .filter(|src| !src.trim().is_empty())
+        .ok_or_else(|| ImageLoadError::Unavailable(Error("img needs src".into())))?;
     let Some(offset) = node.source_offset else {
         return source.load_image(src, fonts, token);
     };
@@ -2286,11 +2414,14 @@ fn inline_box_glyph(
         cancelled(token)?;
         match load_node_image(node, fonts, source, token) {
             Ok(data) => Some(data),
-            Err(error) if !error.0.starts_with("render limit exceeded:") => {
+            Err(error) => {
+                let error = Error::from(error);
+                if error.0.starts_with("render limit exceeded:") || error.0 == "render cancelled" {
+                    return Err(error);
+                }
                 warnings.push(source.image_warning(node, &error));
                 None
             }
-            Err(error) => return Err(error),
         }
     } else {
         None
@@ -3651,7 +3782,7 @@ impl Flow {
         Ok(())
     }
 
-    fn render_page_backgrounds(&mut self) -> Result<()> {
+    fn render_page_backgrounds(&mut self, css_text: &str) -> Result<()> {
         use css::PageBackgroundSize::{Contain, Cover, Dimensions};
 
         fn for_layer<T: Copy>(values: &[T], index: usize, default: T) -> T {
@@ -3661,7 +3792,7 @@ impl Flow {
                 .unwrap_or(default)
         }
 
-        let mut images = HashMap::<String, Arc<ImageData>>::new();
+        let mut images = HashMap::<String, Option<Arc<ImageData>>>::new();
         for page_index in 0..self.pages.len() {
             let page = self.pages[page_index].style.clone();
             let background = page.background;
@@ -3685,11 +3816,36 @@ impl Flow {
                     data.clone()
                 } else {
                     let data =
-                        self.source
-                            .load_image(source, &self.fonts, self.cancel.as_deref())?;
+                        match self
+                            .source
+                            .load_image(source, &self.fonts, self.cancel.as_deref())
+                        {
+                            Ok(data) => Some(data),
+                            Err(error) if self.source.recover_image_errors && error.can_omit() => {
+                                let error = Error::from(error);
+                                let mut warning = Diagnostic::new(
+                                    "page-background-image",
+                                    format!("{}; page background layer was omitted", error.0),
+                                );
+                                if let Some((label, (line, column))) = text_token_location(
+                                    source,
+                                    &self.source.html,
+                                    css_text,
+                                    self.source.source_name.as_deref(),
+                                ) {
+                                    warning.source = Some(label.to_owned());
+                                    warning.line = Some(line);
+                                    warning.column = Some(column);
+                                }
+                                self.warnings.push(warning);
+                                None
+                            }
+                            Err(error) => return Err(error.into()),
+                        };
                     images.insert(source.to_owned(), data.clone());
                     data
                 };
+                let Some(data) = data else { continue };
                 let [left, top, right, bottom] =
                     area(for_layer(&background.content_origins, index, false));
                 let [clip_x, clip_y, clip_right, clip_bottom] =
@@ -6649,16 +6805,28 @@ impl Flow {
         Ok(())
     }
     fn image(&mut self, node: &Node) -> Result<()> {
-        self.begin(&node.style)?;
         let data = match load_node_image(node, &self.fonts, &self.source, self.cancel.as_deref()) {
             Ok(data) => data,
-            Err(error) if error.0 == "unsupported image data URI media type" => {
+            Err(ImageLoadError::MalformedSvg(error)) => {
+                self.warnings.push(self.source.image_warning(node, &error));
+                return Ok(());
+            }
+            Err(error) if self.source.recover_image_errors && error.can_omit() => {
+                self.warnings
+                    .push(self.source.image_warning(node, &error.into()));
+                return Ok(());
+            }
+            Err(ImageLoadError::Other(error))
+                if error.0 == "unsupported image data URI media type" =>
+            {
+                self.begin(&node.style)?;
                 self.warnings.push(self.source.image_warning(node, &error));
                 self.finish(&node.style);
                 return Ok(());
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
+        self.begin(&node.style)?;
         let (iw, ih) = (data.display_width, data.display_height);
         let mut box_width = node
             .style

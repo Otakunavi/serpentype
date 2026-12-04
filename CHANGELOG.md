@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.2 — 2026-12-04
+
+- Decode percent-encoded raster and SVG image data URLs. Supported SVG remains vector in the PDF.
+- Keep producing a PDF when an HTML image is unusable. Report malformed SVG, missing or corrupt images and failed page background layers through source-located diagnostics.
+- Read actual image attributes when resolving HTML resources, support temporary file streams and accept `font-weight: normal` in `@font-face` declarations.
+- Check that both production fixtures paint their QR placeholders and match WeasyPrint's page count and dimensions. Exercise the zero-width inline-block warning separately.
+
 ## 0.11.1 — 2026-11-24
 
 - Keep a CSS Grid row together when it fits on the next page. This prevents

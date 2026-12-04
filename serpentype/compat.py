@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from importlib.resources import files
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlsplit
@@ -17,10 +18,8 @@ from .resources import ResourceKind, ResourceLoader
 
 _FONT_FACE = re.compile(r"@font-face\s*\{([^{}]*)\}", re.IGNORECASE | re.DOTALL)
 _URL = re.compile(r"url\(\s*(['\"]?)(.*?)\1\s*\)", re.IGNORECASE | re.DOTALL)
-_IMG = re.compile(r"<img\b[^>]*>", re.IGNORECASE | re.DOTALL)
-_SRC = re.compile(
-    r"\bsrc\s*=\s*(?:\"(?P<double>[^\"]*)\"|'(?P<single>[^']*)'|(?P<bare>[^\s>]+))",
-    re.IGNORECASE | re.DOTALL,
+_HTML_ATTRIBUTE = re.compile(
+    r"([^\s=/>]+)(?:\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+))?",
 )
 
 
@@ -36,8 +35,10 @@ def _read_source(*, string=None, filename=None, file_obj=None, encoding=None):
     elif file_obj is not None:
         data = file_obj.read()
         name = getattr(file_obj, "name", None)
-        inferred_base = Path(name).resolve().parent if name and Path(name).is_file() else None
-        source_name = os.fspath(name) if name else None
+        if isinstance(name, (str, os.PathLike)) and name:
+            source_name = os.fsdecode(name)
+        inferred_base = (Path(source_name).resolve().parent
+                         if source_name is not None and Path(source_name).is_file() else None)
     else:
         data = string
         inferred_base = None
@@ -126,7 +127,8 @@ def _extract_font_faces(css: str, base_url, inferred_base, loader=None):
             source = loader.load(_resource_url(candidates[0], base_url, inferred_base),
                                  ResourceKind.FONT).data
         weight_text = (_declaration(block, "font-weight") or "400").lower()
-        weight = 700 if weight_text == "bold" else int(weight_text)
+        weight_keywords = {"normal": 400, "bold": 700}
+        weight = weight_keywords[weight_text] if weight_text in weight_keywords else int(weight_text)
         style = (_declaration(block, "font-style") or "normal").lower()
         faces.append(_FontFace(source, family.strip("'\" "), weight, style))
         return ""
@@ -241,32 +243,62 @@ class Document:
 
 
 def _rewrite_file_images(source: str, base_url, inferred_base, loader=None):
-    def rewrite_tag(match):
-        tag = match.group()
-        src_match = _SRC.search(tag)
-        if not src_match:
-            return tag
-        group = next(name for name in ("double", "single", "bare") if src_match.group(name) is not None)
-        src = html_module.unescape(src_match.group(group))
-        if src.startswith("data:"):
-            return tag
+    def replacement_for(src):
+        if not src or not src.strip() or src.startswith("data:"):
+            return None
         if loader is not None:
             resource = loader.load(_resource_url(src, base_url, inferred_base),
                                    ResourceKind.IMAGE)
             mime = resource.media_type or mimetypes.guess_type(src)[0] or "application/octet-stream"
-            replacement = f"data:{mime};base64,{base64.b64encode(resource.data).decode('ascii')}"
-            start, end = src_match.span(group)
-            return tag[:start] + replacement + tag[end:]
-        elif src.startswith("file:"):
-            path = _local_path(src, base_url, inferred_base)
-        elif urlsplit(src).scheme:
+            return f"data:{mime};base64,{base64.b64encode(resource.data).decode('ascii')}"
+        if src.startswith("file:"):
+            return str(_local_path(src, base_url, inferred_base))
+        if urlsplit(src).scheme:
             raise ValueError(f"remote image is unsupported: {src}")
-        else:
-            return tag
-        start, end = src_match.span(group)
-        return tag[:start] + str(path) + tag[end:]
+        return None
 
-    return _IMG.sub(rewrite_tag, source)
+    line_starts = [0] + [newline.end() for newline in re.finditer("\n", source)]
+    pieces = []
+    copied = 0
+
+    class ImageSources(HTMLParser):
+        CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + ("title", "textarea")
+
+        def parse_marked_section(self, start, report=1):
+            try:
+                return super().parse_marked_section(start, report)
+            except AssertionError:
+                return self.parse_bogus_comment(start, report)
+
+        def handle_starttag(self, tag, attrs):
+            nonlocal copied
+            if tag != "img":
+                return
+            src = next((value for name, value in attrs if name == "src"), None)
+            replacement = replacement_for(src)
+            if replacement is None:
+                return
+            raw_tag = self.get_starttag_text()
+            attribute = next((match for match in _HTML_ATTRIBUTE.finditer(raw_tag, 4)
+                              if match.group(1).lower() == "src"), None)
+            if attribute is None or attribute.group(2) is None:
+                return
+            line, column = self.getpos()
+            offset = line_starts[line - 1] + column
+            start, end = attribute.span(2)
+            pieces.append(source[copied:offset + start])
+            pieces.append(f'"{html_module.escape(replacement, quote=True)}"')
+            raw_value = attribute.group(2)
+            if "\n" in raw_value:
+                pieces.append("\n" * raw_value.count("\n"))
+                pieces.append(" " * len(raw_value.rsplit("\n", 1)[1]))
+            copied = offset + end
+
+    parser = ImageSources()
+    parser.feed(source)
+    parser.close()
+    pieces.append(source[copied:])
+    return "".join(pieces)
 
 
 class HTML:
@@ -312,7 +344,7 @@ class HTML:
         prepared = Renderer(fonts=config.registry, base_dir=str(base_dir),
                             presentational_hints=presentational_hints,
                             source_name=self._source_name, limits=limits,
-                            use_font_bbox_for_line_height=True).layout(
+                            use_font_bbox_for_line_height=True, recover_image_errors=True).layout(
             html, css_text
         )
         return Document(prepared)
