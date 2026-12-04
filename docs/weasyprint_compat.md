@@ -21,9 +21,16 @@ HTML(file_obj=html_file).write_pdf(
 )
 ```
 
-Only the two import lines change in the `aliens` function. The same output types and target behavior are available: `write_pdf()` returns bytes with no target, writes and returns `None` for a binary file object or path, and `render().pages` supports `len()`. CSS and HTML accept `string`, `filename`, or `file_obj`. CSS `@font-face` rules using local TTF, CFF-outline OTF, WOFF and WOFF2 files (including `file://` URLs) are registered before layout. HTML local PNG/JPEG resources and base64 raster/SVG `data:` images work. Supported SVG is preserved as vector PDF content and uses registered fonts; Pillow is no longer needed.
+Only the two import lines change in the `aliens` function. The same output types and target behavior are available: `write_pdf()` returns bytes with no target, writes and returns `None` for a binary file object or path, and `render().pages` supports `len()`. CSS and HTML accept `string`, `filename`, or `file_obj`. CSS `@font-face` rules using local TTF, CFF-outline OTF, WOFF and WOFF2 files (including `file://` URLs) are registered before layout. HTML accepts local PNG/JPEG resources and base64- or percent-encoded raster and SVG `data:` images. Supported SVG is preserved as vector PDF content and uses registered fonts; Pillow is no longer needed.
 
 ## Rendering and compatibility boundary
+
+`HTML.render()` records a warning in `Document.diagnostics` for a missing `src`,
+an unavailable local block image, a damaged image payload, or a broken `@page`
+background layer. Affected images or layers are omitted while the remaining
+content is rendered. Resource limits, cancellation and resource-loader policy
+errors still abort rendering. Direct `Renderer` callers can enable the extra
+image recovery with `recover_image_errors=True` in non-strict mode.
 
 `HTML` and `CSS` always render through Serpentype's Rust engine. There is no backend selector and no WeasyPrint import in the production package. The API preserves common call shapes and selected resource-loader conventions; it does not promise complete layout or PDF equivalence with the reference renderer. Use the capability matrix and visual regression tests to check the supported subset.
 

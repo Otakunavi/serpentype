@@ -7,6 +7,7 @@ import re
 import tempfile
 import unittest
 from unittest import mock
+from urllib.parse import quote_from_bytes
 from urllib.request import HTTPRedirectHandler
 from pathlib import Path
 
@@ -1010,6 +1011,36 @@ class Release020Tests(unittest.TestCase):
         with self.assertRaises(serpentype.RenderLimitError):
             limited.layout(f"<img src='{uri}'>")
 
+    def test_percent_encoded_image_data_uris(self):
+        svg = (b'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">'
+               b'<rect width="20" height="10" fill="#123456"/></svg>')
+        png = (Path(__file__).parent / "fixtures" / "alpha.png").read_bytes()
+        for media_type, image, subtype in (
+            ("image/svg+xml;charset=utf-8", svg, b"/Subtype /Form"),
+            ("image/png", png, b"/Subtype /Image"),
+        ):
+            with self.subTest(media_type=media_type):
+                payload = quote_from_bytes(image, safe="")
+                html = f"<img src='data:{media_type},{payload}'>"
+                base64_payload = base64.b64encode(image).decode("ascii")
+                base64_html = f"<img src='data:{media_type};base64,{base64_payload}'>"
+                pdf = serpentype.HTML(string=html).write_pdf()
+                self.assertIn(subtype, pdf)
+                self.assertEqual(pdf, serpentype.HTML(string=base64_html).write_pdf())
+
+                exact = serpentype.Renderer(
+                    limits=serpentype.RenderLimits(max_resource_bytes=len(image))
+                )
+                self.assertIn(subtype, bytes(exact.layout(html).to_pdf()))
+                limited = serpentype.Renderer(
+                    limits=serpentype.RenderLimits(max_resource_bytes=len(image) - 1)
+                )
+                with self.assertRaises(serpentype.RenderLimitError):
+                    limited.layout(html)
+
+        with self.assertRaisesRegex(ValueError, "invalid image data URI percent escape"):
+            self.renderer.layout("<img src='data:image/png,%3Z'>")
+
     def test_svg_local_data_and_invalid_input(self):
         svg = ("<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80' "
                "viewBox='0 0 120 80'><defs><linearGradient id='g'><stop stop-color='red'/>"
@@ -1032,8 +1063,10 @@ class Release020Tests(unittest.TestCase):
             self.assertIn(b"/Subtype /Form",
                           bytes(low_dpi.layout("<img src='shape.svg'>").to_pdf()))
             (root / "invalid.svg").write_text("<svg><path")
-            with self.assertRaisesRegex(ValueError, "SVG"):
-                renderer.layout("<img src='invalid.svg'>")
+            invalid = renderer.layout("<img src='invalid.svg' style='display:block'>")
+            self.assertNotIn(b"/Subtype /Form", bytes(invalid.to_pdf()))
+            warning, = [d for d in invalid.diagnostics if d.code == "image-decode"]
+            self.assertIn("SVG XML parse", warning.message)
             limited = serpentype.Renderer(base_dir=str(root),
                 limits=serpentype.RenderLimits(max_image_pixels=100))
             with self.assertRaises(serpentype.RenderLimitError):

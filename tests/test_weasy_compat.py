@@ -9,7 +9,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-from serpentype import CSS, HTML
+from serpentype import CSS, HTML, RenderLimitError, RenderLimits, ResourceLoader
 from serpentype.text.fonts import FontConfiguration
 from serpentype import bundled_font_path
 
@@ -119,6 +119,7 @@ class WeasyCompatTests(unittest.TestCase):
             from weasyprint.text.fonts import FontConfiguration as WeasyFontConfiguration
         except ImportError:
             self.skipTest("install the test-weasy extra to render the reference PDFs")
+        from pypdf import PdfReader
 
         fixtures = ROOT / "tests" / "fixtures"
         base_url = fixtures.as_uri() + "/"
@@ -137,12 +138,17 @@ class WeasyCompatTests(unittest.TestCase):
                 document = HTML(string=html, base_url=base_url).render(
                     stylesheets=[native_css], font_config=native_fonts
                 )
-                diagnostic_codes = {diagnostic.code for diagnostic in document.diagnostics}
-                self.assertNotIn("inline-block-width", diagnostic_codes)
-                self.assertGreater(len(document.pages), 0)
-                native_pdf = document.write_pdf()
-                self.assertTrue(native_pdf.startswith(b"%PDF-"))
-                self.assertIn(b"/Subtype /Form", native_pdf)
+                self.assertNotIn("inline-block-width", {d.code for d in document.diagnostics})
+                native_pages = PdfReader(BytesIO(document.write_pdf())).pages
+                self.assertEqual(len(native_pages), 4)
+
+                first_page = native_pages[0]
+                xobjects = first_page["/Resources"]["/XObject"]
+                painted_forms = [
+                    operands[0] for operands, operator in first_page.get_contents().operations
+                    if operator == b"Do" and xobjects[operands[0]]["/Subtype"] == "/Form"
+                ]
+                self.assertEqual(len(painted_forms), 1)
 
                 weasy_fonts = WeasyFontConfiguration()
                 weasy_css = WeasyCSS(
@@ -151,13 +157,28 @@ class WeasyCompatTests(unittest.TestCase):
                 reference = WeasyHTML(string=html, base_url=base_url).write_pdf(
                     stylesheets=[weasy_css], font_config=weasy_fonts
                 )
-                self.assertTrue(reference.startswith(b"%PDF-"))
-                from pypdf import PdfReader
+                reference_pages = PdfReader(BytesIO(reference)).pages
+                self.assertEqual(len(native_pages), len(reference_pages))
+                for native, weasy in zip(native_pages, reference_pages):
+                    self.assertAlmostEqual(
+                        float(native.mediabox.width), float(weasy.mediabox.width), places=2
+                    )
+                    self.assertAlmostEqual(
+                        float(native.mediabox.height), float(weasy.mediabox.height), places=2
+                    )
 
-                self.assertEqual(
-                    len(document.pages),
-                    len(PdfReader(BytesIO(reference)).pages),
-                )
+    def test_inline_block_without_content_width_warns_and_keeps_surrounding_text(self):
+        from pypdf import PdfReader
+
+        document = HTML(string=(
+            '<p>Before</p>\n'
+            '<p>Left <span style="display:inline-block;width:0">Omitted</span> Right</p>'
+        )).render()
+        warning, = [d for d in document.diagnostics if d.code == "inline-block-width"]
+        self.assertEqual(warning.severity, "warning")
+        self.assertEqual((warning.source, warning.line, warning.column), ("<html>", 2, 9))
+        page, = PdfReader(BytesIO(document.write_pdf())).pages
+        self.assertEqual(page.extract_text().split(), ["Before", "Left", "Right"])
 
     def test_aliens_get_pdf_call_shape(self):
         fonts = FontConfiguration()
@@ -245,11 +266,113 @@ class WeasyCompatTests(unittest.TestCase):
             string=f'<img src="data:image/svg+xml;base64,{path_svg}">',
         ).write_pdf()
         self.assertIn(b"/Subtype /Form", path_pdf)
-        malformed = base64.b64encode(b'<svg><path').decode()
-        with self.assertRaisesRegex(ValueError, "SVG"):
+
+    def test_malformed_block_svg_is_omitted_with_a_diagnostic(self):
+        from pypdf import PdfReader
+
+        malformed_xml = base64.b64encode(b"<svg><path").decode("ascii")
+        malformed_utf8 = base64.b64encode(b"\xff").decode("ascii")
+        prefix, suffix = "<p>Before</p>\n", "\n<p>After</p>"
+        cases = (
+            (f"data:image/svg+xml;base64,{malformed_xml}", "SVG XML parse"),
+            (f"data:image/svg+xml;base64,{malformed_utf8}", "SVG UTF-8"),
+            ("data:image/svg+xml;base64,!!!", "invalid image data URI base64"),
+            ("data:image/svg+xml,%3Z", "invalid image data URI percent escape"),
+            ("data:image/svg+xml;base64", "invalid image data URI"),
+        )
+        for uri, reason in cases:
+            with self.subTest(uri=uri):
+                image = f'<img style="display:block;break-before:page" src="{uri}">'
+                source = prefix + image + suffix
+                document = HTML(string=source).render()
+                pdf = document.write_pdf()
+                self.assertNotIn(b"/Subtype /Form", pdf)
+                page, = PdfReader(BytesIO(pdf)).pages
+                self.assertEqual(page.extract_text().split(), ["Before", "After"])
+                warning, = [d for d in document.diagnostics if d.code == "image-decode"]
+                self.assertEqual(warning.severity, "warning")
+                self.assertEqual((warning.source, warning.line, warning.column), ("<html>", 2, 1))
+                self.assertIn(reason, warning.message)
+                self.assertIn("image was omitted", warning.message)
+
+    def test_html_continues_after_unavailable_or_damaged_images(self):
+        broken_png = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii")
+        png = (ROOT / "tests" / "fixtures" / "blue.png").read_bytes()
+        valid_png = base64.b64encode(png).decode("ascii")
+        cases = (
+            ("", "img needs src"),
+            ("src=' '", "img needs src"),
+            ("src='missing.png'", "missing.png"),
+            ("src='data:image/png,%3Z'", "invalid image data URI percent escape"),
+            (f"src='data:image/png;base64,{broken_png}'", "image dimensions"),
+            (f"src='data:image/jpeg;base64,{valid_png}'", "media type does not match content"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for attributes, reason in cases:
+                with self.subTest(attributes=attributes):
+                    source = f"<p>Before</p>\n<img style='display:block' {attributes}>\n"
+                    source += f"<img src='data:image/png;base64,{valid_png}'><p>After</p>"
+                    document = HTML(string=source, base_url=directory).render()
+                    self.assertIn(b"/Subtype /Image", document.write_pdf())
+                    warning, = [d for d in document.diagnostics if d.code == "image-decode"]
+                    self.assertEqual((warning.source, warning.line, warning.column), ("<html>", 2, 1))
+                    self.assertIn(reason, warning.message)
+        with self.assertRaises(RenderLimitError):
+            HTML(string=f"<img src='data:image/png;base64,{valid_png}'>").render(
+                limits=RenderLimits(max_image_pixels=1)
+            )
+
+    def test_page_background_omits_only_the_broken_layer(self):
+        png_bytes = (ROOT / "tests" / "fixtures" / "blue.png").read_bytes()
+        png = base64.b64encode(png_bytes).decode("ascii")
+        css = CSS(string=(
+            "@page {\n"
+            f"  background-image: url('data:image/svg+xml,%3Z'), url('data:image/png;base64,{png}');\n"
+            "  background-repeat: no-repeat;\n"
+            "}"
+        ))
+        html = HTML(string="<p>First page</p><p style='break-before:page'>Second page</p>")
+        document = html.render(stylesheets=[css])
+        self.assertEqual(len(document.pages), 2)
+        self.assertIn(b"/Subtype /Image", document.write_pdf())
+        warning, = [d for d in document.diagnostics if d.code == "page-background-image"]
+        self.assertEqual((warning.source, warning.line, warning.column), ("<css>", 2, 26))
+        self.assertEqual(warning.occurrences, 1)
+        with self.assertRaises(RenderLimitError):
+            html.render(stylesheets=[css], limits=RenderLimits(max_resource_bytes=1))
+
+    def test_html_image_rewrite_only_fetches_actual_src_attributes(self):
+        png = (ROOT / "tests" / "fixtures" / "blue.png").read_bytes()
+        urls = []
+
+        def fetch(url):
+            urls.append(url)
+            return {"string": png, "mime_type": "image/png"}
+
+        html = HTML(
+            string=("<!-- <img src='memory:comment'> -->\n"
+                    "<![unknown] >\n"
+                    "<script>let x = \"<img src='memory:script'>\";</script>\n"
+                    "<img alt='1 > 0' data-src='memory:lazy'\n src=memory:actual>"),
+            url_fetcher=fetch,
+        )
+        self.assertIn(b"/Subtype /Image", html.write_pdf())
+        self.assertEqual(urls, ["memory:actual"])
+        with self.assertRaisesRegex(ValueError, "resource URL scheme is not allowed"):
             HTML(
-                string=f'<img src="data:image/svg+xml;base64,{malformed}">',
-            ).write_pdf()
+                string="<img src='https://example.invalid/blocked.png'>",
+                resource_loader=ResourceLoader(allowed_schemes=("memory",)),
+            ).render()
+
+    def test_html_accepts_a_file_descriptor_stream_and_normal_font_weight(self):
+        font = Path(bundled_font_path()).as_uri()
+        css = CSS(string=(
+            f"@font-face {{ font-family: Test; src: url('{font}'); font-weight: normal }}"
+        ))
+        with tempfile.TemporaryFile() as stream:
+            stream.write(b"<p style='font-family:Test'>From a file descriptor</p>")
+            stream.seek(0)
+            self.assertTrue(HTML(file_obj=stream).write_pdf(stylesheets=[css]).startswith(b"%PDF-"))
 
 
 if __name__ == "__main__":

@@ -89,9 +89,11 @@ contain inline font-family declarations. Both engines now render both files to
 four pages. Word sequence similarity is 96.51% for the notice and 99.30% for
 the appendix; normalized line sequence similarity is 57.91% and 79.88%.
 
-Serpentype emits `inline-block-width` warnings at the QR placeholder and omits
-that inline-block's contents when it has no usable content width. These warnings
-are visible in the JSON report alongside the page and text comparison results.
+The baseline comparison report recorded `inline-block-width` warnings and omitted
+QR placeholders. The current regression test checks that Serpentype paints the QR
+placeholder as a vector on page one of both fixtures and matches WeasyPrint's page
+count and dimensions. A separate test exercises the warning and PDF fallback for
+an inline block with zero content width.
 
 The Russian and Kazakh notice templates are also included as `notice_ru` and
 `notice_kk`. In the current run, each engine produced five pages for each
