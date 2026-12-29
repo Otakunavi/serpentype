@@ -182,6 +182,23 @@ class ApiTests(unittest.TestCase):
                 )
             self.assertRegex(info, r"Page\s+3 size:\s+841\.89 x 595\.28")
 
+    def test_cameral_advice_number_and_date_share_the_pdf_baseline(self):
+        # Registration row from esf_turnover_advice_appendency_ru.html.jinja.
+        from serpentype import HTML
+
+        fixture = Path(__file__).parent / "fixtures" / "inline_block_baseline.html"
+        pdf = HTML(string=fixture.read_text(encoding="utf-8")).write_pdf()
+        streams = re.findall(rb"\nstream\n(.*?)\nendstream", pdf, re.S)
+        content = [zlib.decompress(stream) for stream in streams if stream.startswith(b"x")]
+        page = next(stream for stream in content if b"BT /F" in stream)
+        ys = [float(y) for y in re.findall(rb" ([\d.]+) Tm <", page)]
+        self.assertGreaterEqual(len(ys), 3)
+        self.assertLessEqual(max(ys) - min(ys), 0.1, ys)
+        if PDFTOTEXT:
+            text = "".join(extracted(pdf).split())
+            for token in ("№", "6201Г985600001000006", "от", "29.12.2026", "г."):
+                self.assertIn(token, text)
+
     def test_margin_boxes_have_separate_positions_and_subset_font(self):
         css = ('@page { size:A4; margin:15mm; '
                '@bottom-left { content:"Long left footer with registration reference"; font-size:8pt } '

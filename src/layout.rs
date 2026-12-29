@@ -2002,6 +2002,10 @@ struct InlineRun {
 #[derive(Clone)]
 struct InlineBox {
     lines: Vec<Line>,
+    // Distance from the top border edge to the parent baseline. Other
+    // vertical-align modes and replaced elements retain their own placement.
+    baseline: Option<f32>,
+    positioned: Vec<Node>,
     style: Style,
     width: f32,
     height: f32,
@@ -2032,84 +2036,52 @@ fn push_line(lines: &mut Vec<Line>, mut glyphs: Vec<Glyph>, default_height: f32)
         glyphs.pop();
     }
     let width = glyphs.iter().map(|g| g.advance).sum();
-    let ascent = glyphs
-        .iter()
-        .map(|g| {
-            g.inline_box.as_ref().map_or_else(
-                || g.size * 0.9 + g.shift,
-                |inline| {
-                    (inline.style.margin[0] + inline.height + g.shift).max(
-                        g.inline_strut
-                            .as_ref()
-                            .map_or(0.0, |strut| strut.ascent + g.shift),
-                    )
-                },
-            )
-        })
-        .fold(default_height * 0.75, f32::max);
-    let descent = glyphs
-        .iter()
-        .map(|g| {
-            g.inline_box.as_ref().map_or_else(
-                || g.size * 0.3 - g.shift,
-                |inline| {
-                    (inline.style.margin[2] - g.shift).max(
-                        g.inline_strut
-                            .as_ref()
-                            .map_or(0.0, |strut| strut.descent - g.shift),
-                    )
-                },
-            )
-        })
-        .fold(0.0, f32::max);
-    let metric_height = ascent + descent;
-    let baseline_ascent = glyphs
-        .iter()
-        .map(|g| {
-            g.inline_box
-                .as_ref()
-                .map_or_else(
-                    || g.font.ascent as f32 / g.font.units_per_em as f32 * g.size + g.shift,
-                    |inline| inline.style.margin[0] + inline.height + g.shift,
-                )
-                .max(
-                    g.inline_strut
-                        .as_ref()
-                        .map_or(0.0, |strut| strut.ascent + g.shift),
-                )
-        })
-        .fold(default_height * 0.75, f32::max);
-    let baseline_descent = glyphs
-        .iter()
-        .map(|g| {
-            g.inline_box
-                .as_ref()
-                .map_or_else(
-                    || -(g.font.descent as f32 / g.font.units_per_em as f32 * g.size) - g.shift,
-                    |inline| inline.style.margin[2] - g.shift,
-                )
-                .max(
-                    g.inline_strut
-                        .as_ref()
-                        .map_or(0.0, |strut| strut.descent - g.shift),
-                )
-        })
-        .fold(0.0, f32::max);
-    let height = glyphs
-        .iter()
-        .map(|g| g.line_height)
-        .fold(default_height.max(metric_height), f32::max)
-        .max(
-            glyphs
-                .iter()
-                .filter_map(|g| g.inline_strut.as_ref().map(|strut| strut.height))
-                .fold(0.0, f32::max),
-        );
-    // Keep line-box sizing compatible with the existing layout rules, but
-    // place glyphs using the face's actual vertical metrics. The old 0.9/0.3
-    // estimate shifted text upward relative to WeasyPrint even when both used
-    // the same font and line-height.
-    let baseline = baseline_ascent + ((height - baseline_ascent - baseline_descent) / 2.0);
+    let mut ascent = default_height * 0.75;
+    let mut descent = 0.0_f32;
+    let mut baseline_ascent = ascent;
+    let mut baseline_descent = 0.0_f32;
+    let mut height = default_height;
+    let mut box_ascent = f32::NEG_INFINITY;
+    let mut box_descent = f32::NEG_INFINITY;
+    for g in &glyphs {
+        height = height.max(g.line_height);
+        let strut_ascent = g.inline_strut.as_ref().map_or(0.0, |s| s.ascent + g.shift);
+        let strut_descent = g.inline_strut.as_ref().map_or(0.0, |s| s.descent - g.shift);
+        if let Some(strut) = &g.inline_strut {
+            height = height.max(strut.height);
+            baseline_ascent = baseline_ascent.max(strut_ascent);
+            baseline_descent = baseline_descent.max(strut_descent);
+        }
+        if let Some(inline) = &g.inline_box {
+            if let Some(offset) = inline.baseline {
+                box_ascent = box_ascent.max(inline.style.margin[0] + offset);
+                box_descent = box_descent.max(inline.height - offset + inline.style.margin[2]);
+                // The placeholder contributes the parent strut to the text metrics.
+            } else {
+                let above = (inline.style.margin[0] + inline.height + g.shift).max(strut_ascent);
+                let below = (inline.style.margin[2] - g.shift).max(strut_descent);
+                ascent = ascent.max(above);
+                descent = descent.max(below);
+                baseline_ascent = baseline_ascent.max(above);
+                baseline_descent = baseline_descent.max(below);
+                continue;
+            }
+        }
+        // Preserve existing text line sizing and use the face metrics for half-leading.
+        ascent = ascent.max(g.size * 0.9 + g.shift);
+        descent = descent.max(g.size * 0.3 - g.shift);
+        let units = g.font.units_per_em as f32;
+        baseline_ascent = baseline_ascent.max(g.font.ascent as f32 / units * g.size + g.shift);
+        baseline_descent =
+            baseline_descent.max(-(g.font.descent as f32 / units * g.size) - g.shift);
+    }
+    height = height.max(ascent + descent);
+    let text_baseline = baseline_ascent + (height - baseline_ascent - baseline_descent) / 2.0;
+    // The nested lines already include their leading. Enclose their margin
+    // boxes on each side of the shared baseline without centering them again.
+    let baseline = text_baseline.max(box_ascent);
+    let text_descent = height - text_baseline;
+    height += (baseline - text_baseline) + (box_descent - text_descent).max(0.0);
     lines.push(Line {
         glyphs,
         width,
@@ -2363,6 +2335,19 @@ fn apply_inline_struts(
     Ok(())
 }
 
+// Keep out-of-flow descendants available for painting, but out of intrinsic
+// width measurement, line breaking and baseline selection.
+fn take_positioned_children(node: &mut Node, positioned: &mut Vec<Node>) {
+    positioned.extend(node.children.extract_if(.., |child| {
+        matches!(child.style.position.as_str(), "absolute" | "fixed")
+    }));
+    for child in &mut node.children {
+        if child.style.display != "inline-block" {
+            take_positioned_children(child, positioned);
+        }
+    }
+}
+
 fn inline_box_has_in_flow_content(node: &Node) -> bool {
     if node.tag == "#text" {
         return !node.text.trim().is_empty()
@@ -2371,7 +2356,8 @@ fn inline_box_has_in_flow_content(node: &Node) -> bool {
     if matches!(node.style.position.as_str(), "absolute" | "fixed") {
         return false;
     }
-    matches!(node.tag.as_str(), "img" | "br" | "table")
+    node.style.display == "inline-block"
+        || matches!(node.tag.as_str(), "img" | "br" | "table")
         || node.children.iter().any(inline_box_has_in_flow_content)
 }
 
@@ -2399,6 +2385,7 @@ fn load_node_image(
 #[allow(clippy::too_many_arguments)] // Kept explicit: these values are the inline layout context.
 fn inline_box_glyph(
     node: &Node,
+    parent: &Style,
     href: Option<Arc<str>>,
     destination: Option<String>,
     containing_width: f32,
@@ -2430,8 +2417,15 @@ fn inline_box_glyph(
     if href.is_some() {
         content_node.attrs.remove("href");
     }
-    let has_content = inline_box_has_in_flow_content(&content_node);
-    let horizontal_edges = style.padding[1] + style.padding[3] + 2.0 * style.border_width;
+    let mut positioned = Vec::new();
+    take_positioned_children(&mut content_node, &mut positioned);
+    let has_content = node.tag == "img"
+        || content_node
+            .children
+            .iter()
+            .any(inline_box_has_in_flow_content);
+    let horizontal_edges =
+        style.padding[1] + style.padding[3] + style.border_widths[1] + style.border_widths[3];
     let horizontal_margins = style.margin[1] + style.margin[3];
     let available_outer = containing_width - horizontal_margins;
     let declared = resolved_dimension(style.width, style.width_percent, containing_width);
@@ -2516,7 +2510,8 @@ fn inline_box_glyph(
     } else {
         lines.iter().map(|line| line.height).sum()
     };
-    let vertical_edges = style.padding[0] + style.padding[2] + 2.0 * style.border_width;
+    let content_top = style.border_widths[0] + style.padding[0];
+    let vertical_edges = content_top + style.padding[2] + style.border_widths[2];
     let natural_height = body_height + vertical_edges;
     let declared_height = resolved_dimension(style.height, style.height_percent, natural_height);
     let minimum_height =
@@ -2536,22 +2531,31 @@ fn inline_box_glyph(
     } else {
         sizing_height + vertical_edges
     };
-    let height = natural_height.max(requested_height);
-    let font = lines
-        .iter()
-        .flat_map(|line| &line.glyphs)
-        .find(|glyph| glyph.inline_box.is_none())
-        .map(|glyph| glyph.font.clone())
-        .map(Ok)
-        .unwrap_or_else(|| {
-            fonts.resolve_with_stretch(
-                &style.family,
-                style.weight,
-                &style.font_style,
-                style.font_stretch,
-                ' ',
-            )
-        })?;
+    let height = if node.tag != "img" && style.overflow != "visible" {
+        requested_height.max(vertical_edges)
+    } else {
+        natural_height.max(requested_height)
+    };
+    // CSS 2.1 §10.8.1: use the last in-flow line, even when an explicit
+    // height leaves space below it. Otherwise use the bottom margin edge.
+    let baseline = (node.tag != "img" && style.vertical_align == "baseline").then(|| {
+        if style.overflow == "visible" {
+            if let Some((last, preceding)) = lines.split_last() {
+                return content_top
+                    + preceding.iter().map(|line| line.height).sum::<f32>()
+                    + last.baseline;
+            }
+        }
+        height + style.margin[2]
+    });
+    let strut = if baseline.is_some() { parent } else { style };
+    let font = fonts.resolve_with_stretch(
+        &strut.family,
+        strut.weight,
+        &strut.font_style,
+        strut.font_stretch,
+        ' ',
+    )?;
     let (id, _) = font.glyph(' ')?;
     let shift = match style.vertical_align.as_str() {
         "super" | "top" => style.font_size * 0.35,
@@ -2568,9 +2572,9 @@ fn inline_box_glyph(
         natural_advance: advance,
         x_offset: 0.0,
         y_offset: 0.0,
-        unicode: Some(Arc::<str>::from(node.plain_text())),
-        size: style.font_size,
-        line_height: style.line_height,
+        unicode: Some(Arc::<str>::from(content_node.plain_text())),
+        size: strut.font_size,
+        line_height: strut.line_height,
         use_font_bbox_for_line_height: style.use_font_bbox_for_line_height,
         color: style.color,
         alpha: style.color_alpha * style.opacity,
@@ -2583,6 +2587,8 @@ fn inline_box_glyph(
         soft_hyphen_advance: 0.0,
         inline_box: Some(Arc::new(InlineBox {
             lines,
+            baseline,
+            positioned,
             style: style.clone(),
             width,
             height,
@@ -2811,6 +2817,7 @@ fn lines_for_shaped(
         if let Some(inline) = &run.inline_box {
             let glyph = inline_box_glyph(
                 inline,
+                &node.style,
                 run.href.clone(),
                 run.destination.clone(),
                 width,
@@ -4447,7 +4454,11 @@ impl Flow {
                     width + horizontal
                 }
             });
-        let shrink_to_fit = if declared_width.is_none() && inset[1].is_some() && inset[3].is_none()
+        // An inline-block with only positioned children can have zero width.
+        // Its children still need an intrinsic width for their own layout.
+        let empty_container = block.w <= horizontal + EPS;
+        let shrink_to_fit = if declared_width.is_none()
+            && (empty_container || (inset[1].is_some() && inset[3].is_none()))
         {
             let intrinsic = lines_for(
                 node,
@@ -4463,16 +4474,22 @@ impl Flow {
             .iter()
             .map(|line| line.width)
             .fold(0.0, f32::max);
-            let intrinsic = if node.style.box_sizing == "border-box" {
-                intrinsic + horizontal
+            if empty_container {
+                // Layout requires a usable content width even for an empty child.
+                (intrinsic + horizontal).max((horizontal + EPS).next_up())
             } else {
-                intrinsic
-            };
-            (intrinsic + 4.0).min(block.w).max(horizontal + EPS)
+                let intrinsic = if node.style.box_sizing == "border-box" {
+                    intrinsic + horizontal
+                } else {
+                    intrinsic
+                };
+                (intrinsic + 4.0).min(block.w).max(horizontal + EPS)
+            }
         } else {
             block.w
         };
         let width = declared_width
+            .or_else(|| empty_container.then_some(shrink_to_fit))
             .or_else(|| match (inset[3], inset[1]) {
                 (Some(left), Some(right)) => Some((block.w - left - right).max(EPS)),
                 (Some(left), None) => Some((block.w - left).max(EPS)),
@@ -4527,7 +4544,9 @@ impl Flow {
         clone.style.break_after = false;
         clone.style.break_before_side = None;
         clone.style.break_after_side = None;
-        clone.style.page_name = None;
+        // An out-of-flow child must not switch its containing page to the
+        // unnamed page style while the current line is being painted.
+        clone.style.page_name = self.page_name.clone();
         if let Some(height) = height {
             clone.style.height = Some(height);
             clone.style.height_percent = None;
@@ -5079,7 +5098,7 @@ impl Flow {
                     column_width,
                     &node.style.text_align,
                     line_index + 1 == last - first,
-                );
+                )?;
                 y += line.height;
             }
             final_y = y;
@@ -6409,7 +6428,15 @@ impl Flow {
             });
         }
     }
-    fn draw_line(&mut self, line: &Line, x: f32, y: f32, width: f32, align: &str, last: bool) {
+    fn draw_line(
+        &mut self,
+        line: &Line,
+        x: f32,
+        y: f32,
+        width: f32,
+        align: &str,
+        last: bool,
+    ) -> Result<()> {
         let has_visible_glyph = line.glyphs.iter().any(|glyph| glyph.visible);
         if has_visible_glyph {
             if let Some(actual) = &line.actual_text {
@@ -6440,7 +6467,7 @@ impl Flow {
             }
             if let Some(inline) = &glyph.inline_box {
                 let box_x = pen + inline.style.margin[3];
-                let box_y = baseline - inline.height;
+                let box_y = baseline - inline.baseline.unwrap_or(inline.height);
                 let transformed = inline.style.transform != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
                 if transformed {
                     let origin_x = box_x + inline.width / 2.0;
@@ -6462,11 +6489,34 @@ impl Flow {
                     });
                 }
                 self.paint_box(box_x, box_y, inline.width, inline.height, &inline.style);
-                let content_x = box_x + inline.style.border_width + inline.style.padding[3];
-                let mut content_y = box_y + inline.style.border_width + inline.style.padding[0];
+                let borders = inline.style.border_widths;
+                let content_x = box_x + borders[3] + inline.style.padding[3];
+                let mut content_y = box_y + borders[0] + inline.style.padding[0];
+                let positioned = inline.style.position != "static" || transformed;
+                let padding_box = ContainingBlock {
+                    x: box_x + borders[3],
+                    y: box_y + borders[0],
+                    w: (inline.width - borders[1] - borders[3]).max(0.0),
+                    h: inline.height - borders[0] - borders[2],
+                    height_is_definite: true,
+                    clip: inline.style.overflow != "visible",
+                };
+                if positioned {
+                    self.containing_blocks.push(padding_box);
+                }
+                if padding_box.clip {
+                    self.visible_item(Item::BeginClip {
+                        x: padding_box.x,
+                        y: padding_box.y,
+                        w: padding_box.w,
+                        h: padding_box.h,
+                        radius: inline.style.border_radius,
+                    });
+                }
                 if let Some(data) = &inline.image {
                     let image_height = (inline.height
-                        - inline.style.border_width * 2.0
+                        - borders[0]
+                        - borders[2]
                         - inline.style.padding[0]
                         - inline.style.padding[2])
                         .max(0.0);
@@ -6506,9 +6556,18 @@ impl Flow {
                             inline.inner_width,
                             &inline.style.text_align,
                             line_index + 1 == inline.lines.len(),
-                        );
+                        )?;
                         content_y += nested.height;
                     }
+                }
+                if padding_box.clip {
+                    self.visible_item(Item::EndClip);
+                }
+                for child in &inline.positioned {
+                    self.node(child)?;
+                }
+                if positioned {
+                    self.containing_blocks.pop();
                 }
                 if inline.style.visibility == "visible" {
                     if let Some(target) = &inline.href {
@@ -6595,6 +6654,7 @@ impl Flow {
         if has_visible_glyph && line.actual_text.is_some() {
             self.visible_item(Item::EndActualText);
         }
+        Ok(())
     }
     fn paragraph(&mut self, node: &Node) -> Result<()> {
         self.begin(&node.style)?;
@@ -6785,7 +6845,7 @@ impl Flow {
                     inner - first_indent,
                     &s.text_align,
                     absolute_index + 1 == lines.len(),
-                );
+                )?;
                 line_y += line.height;
             }
             if s.overflow == "hidden" {
@@ -7326,25 +7386,25 @@ impl Flow {
                     {
                         self.new_page()?;
                     }
-                    self.draw_table_section(&heads, &widths);
+                    self.draw_table_section(&heads, &widths)?;
                     header_drawn = true;
                 } else if group_height <= usable + EPS
                     && self.y + group_height > self.limit() - footer_height + EPS
                 {
-                    self.draw_table_footer(&foots, &widths);
+                    self.draw_table_footer(&foots, &widths)?;
                     self.new_page()?;
-                    self.draw_table_section(&heads, &widths);
+                    self.draw_table_section(&heads, &widths)?;
                 }
                 if group_height <= usable + EPS {
-                    self.draw_rowspan_group(&bodies, &widths, row_index, group_end, &heights);
+                    self.draw_rowspan_group(&bodies, &widths, row_index, group_end, &heights)?;
                 } else {
                     let mut fragment_start = 0.0;
                     while fragment_start < group_height - EPS {
                         let available = self.limit() - footer_height - self.y;
                         if available <= EPS {
-                            self.draw_table_footer(&foots, &widths);
+                            self.draw_table_footer(&foots, &widths)?;
                             self.new_page()?;
-                            self.draw_table_section(&heads, &widths);
+                            self.draw_table_section(&heads, &widths)?;
                             continue;
                         }
                         let desired_end = (fragment_start + available).min(group_height);
@@ -7363,12 +7423,12 @@ impl Flow {
                             group_end,
                             &heights,
                             fragment_start..fragment_end,
-                        );
+                        )?;
                         fragment_start = fragment_end;
                         if fragment_start < group_height - EPS {
-                            self.draw_table_footer(&foots, &widths);
+                            self.draw_table_footer(&foots, &widths)?;
                             self.new_page()?;
-                            self.draw_table_section(&heads, &widths);
+                            self.draw_table_section(&heads, &widths)?;
                         }
                     }
                 }
@@ -7398,7 +7458,7 @@ impl Flow {
                     {
                         self.paint_collapsed_row_boundary(row, &widths, self.y - previous.row_gap);
                     }
-                    self.draw_table_footer(&foots, &widths);
+                    self.draw_table_footer(&foots, &widths)?;
                     self.new_page()?;
                     self.ensure_header(&heads, &widths, header_height, footer_height, row)?;
                 }
@@ -7416,7 +7476,7 @@ impl Flow {
                                 self.y - previous.row_gap,
                             );
                         }
-                        self.draw_table_footer(&foots, &widths);
+                        self.draw_table_footer(&foots, &widths)?;
                         self.new_page()?;
                         self.ensure_header(&heads, &widths, header_height, footer_height, row)?;
                         continue;
@@ -7426,18 +7486,18 @@ impl Flow {
                     ));
                 }
                 let take = take.min(remaining);
-                self.draw_row(row, &widths, offset, take);
+                self.draw_row(row, &widths, offset, take)?;
                 offset += take;
                 if offset < row.line_count {
                     self.paint_collapsed_row_boundary(row, &widths, self.y - row.row_gap);
-                    self.draw_table_footer(&foots, &widths);
+                    self.draw_table_footer(&foots, &widths)?;
                     self.new_page()?;
                     self.ensure_header(&heads, &widths, header_height, footer_height, row)?;
                 }
             }
             row_index += 1;
         }
-        self.draw_table_footer(&foots, &widths);
+        self.draw_table_footer(&foots, &widths)?;
         self.y += table.style.margin[2];
         self.finish(&table.style);
         Ok(())
@@ -7983,18 +8043,19 @@ impl Flow {
             }
         }
     }
-    fn draw_table_section(&mut self, rows: &[Row], widths: &[f32]) {
+    fn draw_table_section(&mut self, rows: &[Row], widths: &[f32]) -> Result<()> {
         let mut index = 0;
         while index < rows.len() {
             let end = Self::rowspan_group_end(rows, index);
             if end > index + 1 {
                 let heights = Self::rowspan_group_heights(rows, index, end);
-                self.draw_rowspan_group(rows, widths, index, end, &heights);
+                self.draw_rowspan_group(rows, widths, index, end, &heights)?;
             } else {
-                self.draw_row(&rows[index], widths, 0, rows[index].line_count);
+                self.draw_row(&rows[index], widths, 0, rows[index].line_count)?;
             }
             index = end;
         }
+        Ok(())
     }
     fn rowspan_group_end(rows: &[Row], start: usize) -> usize {
         let mut end = start + 1;
@@ -8058,9 +8119,9 @@ impl Flow {
         start: usize,
         end: usize,
         heights: &[f32],
-    ) {
+    ) -> Result<()> {
         let height: f32 = heights.iter().sum();
-        self.draw_rowspan_fragment(rows, widths, start, end, heights, 0.0..height);
+        self.draw_rowspan_fragment(rows, widths, start, end, heights, 0.0..height)
     }
     fn rowspan_offsets(heights: &[f32]) -> Vec<f32> {
         let mut offsets = Vec::with_capacity(heights.len() + 1);
@@ -8135,7 +8196,7 @@ impl Flow {
         end: usize,
         heights: &[f32],
         fragment: std::ops::Range<f32>,
-    ) {
+    ) -> Result<()> {
         let fragment_start = fragment.start;
         let fragment_end = fragment.end;
         let page_y = self.y;
@@ -8186,7 +8247,7 @@ impl Flow {
                             inner_width,
                             &cell.style.text_align,
                             line_index + 1 == cell.lines.len(),
-                        );
+                        )?;
                     }
                     line_top = line_bottom;
                 }
@@ -8199,6 +8260,7 @@ impl Flow {
             }
         }
         self.y += fragment_end - fragment_start;
+        Ok(())
     }
     fn table_cell_vertical_offset(
         style: &Style,
@@ -8244,14 +8306,13 @@ impl Flow {
         {
             self.new_page()?;
         }
-        self.draw_table_section(heads, widths);
-        Ok(())
+        self.draw_table_section(heads, widths)
     }
-    fn draw_table_footer(&mut self, foots: &[Row], widths: &[f32]) {
-        self.draw_table_section(foots, widths);
+    fn draw_table_footer(&mut self, foots: &[Row], widths: &[f32]) -> Result<()> {
+        self.draw_table_section(foots, widths)
     }
     // A row fragment consumes at least one line. Every continuation starts with the header.
-    fn draw_row(&mut self, row: &Row, widths: &[f32], start: usize, count: usize) {
+    fn draw_row(&mut self, row: &Row, widths: &[f32], start: usize, count: usize) -> Result<()> {
         let height = count as f32 * row.step + row.pad;
         let bottom_extra = if start + count >= row.line_count {
             row.bottom_extra
@@ -8295,7 +8356,7 @@ impl Flow {
                     w - cell.style.padding[1] - cell.style.padding[3] - 2.0 * border_inset,
                     &cell.style.text_align,
                     start + local_index + 1 == cell.lines.len(),
-                );
+                )?;
                 line_y += row.step;
             }
             if !cell.items.is_empty() && start == 0 {
@@ -8306,5 +8367,6 @@ impl Flow {
         if start + count >= row.line_count {
             self.y += row.row_gap;
         }
+        Ok(())
     }
 }
