@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.3 — 2026-12-29
+
+- Use the last in-flow line as the baseline of an inline block and include its margins when sizing the surrounding line.
+- Use the bottom margin edge for empty inline blocks and for overflow values other than visible.
+- Keep positioned descendants out of line measurements and preserve the containing page when painting them.
+- Check the number and date in an advice header against the surrounding text in the generated PDF.
+
 ## 0.11.2 — 2026-12-04
 
 - Decode percent-encoded raster and SVG image data URLs. Supported SVG remains vector in the PDF.

@@ -834,6 +834,237 @@ fn min_max_dimensions_constrain_block_geometry_without_clipping_text() {
     assert!(text_position(&doc, 'A').unwrap().1 >= rects[1].1);
 }
 
+fn assert_same_baseline(doc: &serpentype::layout::PreparedDocument, chars: &str) {
+    let positions: Vec<_> = chars
+        .chars()
+        .map(|ch| text_position(doc, ch).expect("missing glyph").1)
+        .collect();
+    for y in &positions {
+        assert!((y - positions[0]).abs() <= 0.1, "{chars}: {positions:?}");
+    }
+}
+
+#[test]
+fn inline_block_matches_text_without_changing_line_spacing_or_pagination() {
+    let renderer = renderer();
+    for height in ["12pt", "1.36", "24pt"] {
+        let css = format!(
+            "@page {{ size:180pt 72pt; margin:0 }} body, p {{ margin:0 }} \
+             p {{ font-size:10pt; line-height:{height} }} .box {{ display:inline-block }}"
+        );
+        let plain = renderer.layout("<p>ABC<br>DEF<br>G</p>", &css).unwrap();
+        let doc = renderer
+            .layout(
+                "<p>A<span class='box'>B</span>C<br>D<span class='box'>E</span>F<br>G</p>",
+                &css,
+            )
+            .unwrap();
+        assert_eq!(doc.pages.len(), 1, "{height}");
+        for ch in "ABCDEFG".chars() {
+            let (x, y) = text_position(&doc, ch).unwrap();
+            let (px, py) = text_position(&plain, ch).unwrap();
+            assert!(
+                (x - px).abs() < 0.1 && (y - py).abs() < 0.1,
+                "{height}: {ch}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inline_blocks_use_each_nested_line_with_its_own_font_and_leading() {
+    let renderer = renderer();
+    renderer
+        .fonts
+        .register_file(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/SourceSans3-Regular.otf"
+            ),
+            "Source Sans",
+            400,
+            "normal",
+        )
+        .unwrap();
+    let doc = renderer
+        .layout(
+            "<p>A<span class='box'><span class='large'>B</span></span>C\
+         <span class='box'><span class='small'>D</span></span>E</p>",
+            "p { font-size:11pt } .box { display:inline-block; font-size:8pt; line-height:10pt } \
+         .large { font-family:'Source Sans'; font-size:18pt; line-height:30pt } \
+         .small { font-size:7pt; line-height:9pt }",
+        )
+        .unwrap();
+    assert_same_baseline(&doc, "ABCDE");
+}
+
+#[test]
+fn inline_block_uses_last_line_even_with_extra_height_and_asymmetric_edges() {
+    let renderer = renderer();
+    for content in ["B<br>C", "B C"] {
+        let doc = renderer
+            .layout(
+                &format!("<p>A<span class='box'>{content}</span>D</p><p>E</p>"),
+                "@page { margin:0 } body, p { margin:0; font-size:10pt; line-height:15pt } \
+             .box { display:inline-block; width:10pt; height:50pt; margin:4pt 0 6pt; \
+             padding:3pt 0 5pt; border-top:2pt solid black; border-bottom:1pt solid black }",
+            )
+            .unwrap();
+        assert_same_baseline(&doc, "ACD");
+        let y = |ch| text_position(&doc, ch).unwrap().1;
+        let reference = renderer
+            .layout(
+                "<p>X</p>",
+                "@page { margin:0 } p { margin:0; font-size:10pt; line-height:15pt }",
+            )
+            .unwrap();
+        let first = text_position(&reference, 'X').unwrap().1;
+        assert!((y('B') - first - 9.0).abs() < 0.1);
+        assert!((y('C') - y('B') - 15.0).abs() < 0.1);
+        assert!((y('E') - first - 71.0).abs() < 0.1);
+    }
+}
+
+#[test]
+fn inline_block_bottom_margin_is_baseline_for_empty_or_non_visible_overflow() {
+    for (overflow, content) in [
+        ("visible", ""),
+        ("visible", "   "),
+        (
+            "visible",
+            "<span style='position:absolute;display:block;top:4pt'>X</span>",
+        ),
+        ("hidden", "B"),
+        ("auto", "B"),
+        ("scroll", "B"),
+        ("clip", "B"),
+    ] {
+        let doc = renderer()
+            .layout(
+                &format!("<p>A<span class='box'>{content}</span>C</p>"),
+                &format!(
+                    "p {{ margin:0 }} .box {{ display:inline-block; position:relative; \
+                width:40pt; height:24pt; padding:2pt; background:red; margin-bottom:7pt; \
+                overflow:{overflow} }}"
+                ),
+            )
+            .unwrap();
+        let bottom = doc.pages[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Rect {
+                    y,
+                    h,
+                    fill: Some(Color(1.0, 0.0, 0.0)),
+                    ..
+                } => Some(y + h),
+                _ => None,
+            })
+            .unwrap();
+        assert_same_baseline(&doc, "AC");
+        let baseline = text_position(&doc, 'A').unwrap().1;
+        assert!(
+            (baseline - bottom - 7.0).abs() < 0.1,
+            "{overflow}: {content}"
+        );
+        if content == "B" {
+            assert!(text_position(&doc, 'B').unwrap().1 < bottom);
+        }
+    }
+}
+
+#[test]
+fn inline_block_absolute_child_is_painted_without_affecting_flow_or_named_page() {
+    let renderer = renderer();
+    let css = "@page appendix { margin:12pt } section { page:appendix } p { margin:0 } \
+        .box { display:inline-block; position:relative; width:60pt } \
+        .abs { display:block; position:absolute; top:24pt; left:2pt; font-size:18pt }";
+    let layout = |extra| {
+        renderer
+            .layout(
+                &format!("<section><p>A<span class='box'>B{extra}</span>C</p><p>D</p></section>"),
+                css,
+            )
+            .unwrap()
+    };
+    let plain = layout("");
+    let doc = layout("<span class='abs'>X<br>Y</span>");
+    assert_eq!(doc.pages.len(), 1);
+    assert_same_baseline(&doc, "ABC");
+    for ch in "ABCD".chars() {
+        assert_eq!(text_position(&doc, ch), text_position(&plain, ch));
+    }
+    assert!(text_position(&doc, 'X').unwrap().1 > text_position(&doc, 'D').unwrap().1);
+    assert!(text_position(&doc, 'Y').unwrap().1 > text_position(&doc, 'X').unwrap().1);
+}
+
+#[test]
+fn inline_block_without_in_flow_width_still_paints_absolute_text() {
+    let doc = renderer()
+        .layout(
+            "<p>A<span class='box'><span class='abs'>X</span></span>B</p>",
+            ".box { display:inline-block; position:relative; margin-bottom:7pt } \
+         .abs { display:block; position:absolute; top:0; left:0 }",
+        )
+        .unwrap();
+    let plain = renderer().layout("<p>AB</p>", "").unwrap();
+    assert_eq!(text_position(&doc, 'B'), text_position(&plain, 'B'));
+    assert!(text_position(&doc, 'X').is_some());
+}
+
+#[test]
+fn inline_block_clipped_content_uses_declared_height_for_bottom_margin() {
+    let doc = renderer()
+        .layout(
+            "<p>A<span class='box'>B<br>C</span>D</p>",
+            "@page { margin:0 } p { margin:0 } \
+         .box { display:inline-block; height:20pt; margin:3pt 0 7pt; overflow:hidden }",
+        )
+        .unwrap();
+    assert!((text_position(&doc, 'A').unwrap().1 - 30.0).abs() < 0.1);
+    assert!(doc.pages[0].items.iter().any(|item| matches!(item,
+        Item::BeginClip { h, .. } if (*h - 20.0).abs() < 0.1)));
+}
+
+#[test]
+fn other_inline_block_alignments_keep_their_existing_box_positions() {
+    for align in ["top", "bottom", "middle", "super", "sub"] {
+        let css = format!(
+            "p {{ margin:0 }} .box {{ display:inline-block; vertical-align:{align}; \
+            width:40pt; height:24pt; background:red }}"
+        );
+        let layout = |content| {
+            renderer()
+                .layout(
+                    &format!("<p>A<span class='box'>{content}</span>C</p><p>D</p>"),
+                    &css,
+                )
+                .unwrap()
+        };
+        let empty = layout("");
+        let filled = layout("B");
+        let box_y = |doc: &serpentype::layout::PreparedDocument| {
+            doc.pages[0]
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    Item::Rect { y, .. } => Some(*y),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(box_y(&empty), box_y(&filled), "{align}");
+        for ch in "ACD".chars() {
+            assert_eq!(
+                text_position(&empty, ch),
+                text_position(&filled, ch),
+                "{align}"
+            );
+        }
+    }
+}
+
 #[test]
 fn inline_block_is_an_atomic_painted_box_inside_the_line() {
     let doc = renderer()

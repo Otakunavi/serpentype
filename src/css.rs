@@ -1997,7 +1997,9 @@ pub fn apply(style: &mut Style, key: &str, value: &str, warnings: &mut Vec<Diagn
             style.display = v.into()
         }
         "visibility" if matches!(v, "visible" | "hidden") => style.visibility = v.into(),
-        "overflow" if matches!(v, "visible" | "hidden") => style.overflow = v.into(),
+        "overflow" if matches!(v, "visible" | "hidden" | "auto" | "scroll" | "clip") => {
+            style.overflow = v.into()
+        }
         "box-sizing" if matches!(v, "content-box" | "border-box") => style.box_sizing = v.into(),
         "position" if matches!(v, "static" | "relative" | "absolute" | "fixed") => {
             style.position = v.into();
